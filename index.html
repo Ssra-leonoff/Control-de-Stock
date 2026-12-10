@@ -394,6 +394,10 @@
   // la fecha (YYYY-MM-DD, hora local): así cargar de nuevo el mismo día
   // reemplaza el valor en vez de duplicarlo. El volumen es mínimo (1 por día).
   let pasajeros = [];
+  // Pedidos del Desayunador: cada documento es un ingreso de mercadería
+  // {date: YYYY-MM-DD, items:[{product, qty}], note, ts}. Se comparan contra
+  // las aperturas (cada apertura = 1 caja/paquete/envase abierto).
+  let pedidosDesayuno = [];
   const PASAJEROS_CAT = "Pasajeros";
   let deletedStats = {};
   let deletedStatsLoaded = false; // recién se trae de Firestore cuando hace falta (pestaña Estadísticas)
@@ -423,6 +427,7 @@
   let adminTab = "movimientos";
   let adminProdFilterCat = "";
   let adminProdSortMode = "";
+  let pedAdmin = { period:"mes", desde:"", hasta:"" }; // filtros de Desayunador > Historial de pedidos
   let desayAdminSub = "historial"; // sub-pestaña dentro de Admin > Desayunador
 
   // Estado del asistente de retiro paso a paso (categoria -> producto -> cantidad -> lista)
@@ -1158,12 +1163,13 @@
   // mensaje de carga (ver whenBackgroundDataReady).
   async function loadBackgroundData(){
     const cutoffTs = Date.now() - RECENT_MOVEMENTS_DAYS * 24 * 60 * 60 * 1000;
-    const [prodSnap, movSnap, desayProdSnap, aperturasSnap, paxSnap, seededFlags] = await Promise.all([
+    const [prodSnap, movSnap, desayProdSnap, aperturasSnap, paxSnap, pedSnap, seededFlags] = await Promise.all([
       db.collection("products").get(),
       db.collection("movements").where("ts", ">=", cutoffTs).get(),
       db.collection("desayunoProductos").get(),
       db.collection("aperturas").get(),
       db.collection("pasajeros").get(),
+      db.collection("pedidosDesayuno").get(),
       getSeededFlags()
     ]);
     products = prodSnap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -1171,6 +1177,7 @@
     movementsLoadedSinceTs = cutoffTs;
     aperturas = aperturasSnap.docs.map(d => ({ id: d.id, ...d.data() }));
     pasajeros = paxSnap.docs.map(d => ({ ...d.data(), id: d.id }));
+    pedidosDesayuno = pedSnap.docs.map(d => ({ ...d.data(), id: d.id }));
 
     if(!seededFlags.desayuno && desayProdSnap.empty){
       desayunoProductos = await seedCollection("desayunoProductos", "desay", DEFAULT_DESAYUNO,
@@ -1361,6 +1368,16 @@
   async function deletePasajeros(dateKey){
     await db.collection("pasajeros").doc(dateKey).delete();
     pasajeros = pasajeros.filter(p => p.id !== dateKey);
+  }
+  async function addPedidoDesayuno(date, items, note){
+    const data = { date, items, ts: Date.now() };
+    if(note) data.note = note.slice(0, 60);
+    const ref = await db.collection("pedidosDesayuno").add(data);
+    pedidosDesayuno.push({ ...data, id: ref.id });
+  }
+  async function deletePedidoDesayuno(id){
+    await db.collection("pedidosDesayuno").doc(id).delete();
+    pedidosDesayuno = pedidosDesayuno.filter(p => p.id !== id);
   }
   // Registra una apertura: guarda automáticamente quién la hizo, la categoría
   // y la fecha/hora exacta (ts = Date.now()), igual que un movimiento normal.
@@ -3464,6 +3481,7 @@
     content.innerHTML = `
       <div class="tabs" style="margin-bottom:14px;">
         <button data-sub="historial" class="${desayAdminSub==='historial'?'active':''}">Historial de aperturas</button>
+        <button data-sub="pedidos" class="${desayAdminSub==='pedidos'?'active':''}">Historial de pedidos</button>
         <button data-sub="grafico" class="${desayAdminSub==='grafico'?'active':''}">Gráfico</button>
         <button data-sub="estadisticas" class="${desayAdminSub==='estadisticas'?'active':''}">Estadísticas</button>
         <button data-sub="productos" class="${desayAdminSub==='productos'?'active':''}">Productos</button>
@@ -3475,6 +3493,7 @@
     });
     const sub = content.querySelector("#desaySubContent");
     if(desayAdminSub === "historial") renderDesayHistorial(sub);
+    else if(desayAdminSub === "pedidos") renderDesayPedidos(sub);
     else if(desayAdminSub === "grafico") renderDesayGrafico(sub);
     else if(desayAdminSub === "estadisticas") renderDesayEstadisticas(sub);
     else renderDesayProductos(sub);
@@ -3577,6 +3596,194 @@
         draw();
       };
     });
+    draw();
+  }
+
+  // --- Historial de pedidos: se registra qué productos ingresaron (y cuántos)
+  // y se compara, por producto y por período, con lo que se fue abriendo.
+  // Cada apertura equivale a 1 caja/paquete/envase, que es la misma unidad en
+  // la que se carga el pedido, por eso los números son comparables. ---
+  function renderDesayPedidos(content){
+    const st = pedAdmin;
+    content.innerHTML = `
+      <div class="card">
+        <h2>Registrar pedido ingresado</h2>
+        <p style="color:var(--ink-soft);font-size:12px;margin-top:-8px;">
+          Tildá los productos que llegaron y poné cuántas cajas/paquetes/envases ingresaron de cada uno.
+        </p>
+        <label>Día en que ingresó</label>
+        <input type="date" id="pdDia" value="${todayKey()}">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <button class="small-btn" id="pdAll">Marcar todos</button>
+          <button class="small-btn" id="pdNone">Desmarcar todos</button>
+        </div>
+        <div style="max-height:380px;overflow:auto;border:1px solid var(--line);border-radius:12px;padding:6px 10px;margin-bottom:14px;">
+          ${desayunoProductos.slice().sort((a,b)=>a.name.localeCompare(b.name,"es",{sensitivity:"base"})).map((p,i)=>`
+            <div class="movrow" style="gap:8px;">
+              <label style="display:flex;align-items:center;gap:8px;margin:0;flex:1;font-size:13px;color:var(--ink);cursor:pointer;">
+                <input type="checkbox" class="pdChk" data-i="${i}" style="width:auto;margin:0;">
+                <span>${esc(p.name)}<span style="display:block;font-size:11px;color:var(--ink-soft);font-weight:500;">${esc(p.medida||"")}</span></span>
+              </label>
+              <input type="number" inputmode="numeric" min="1" max="9999" value="1" class="pdQty" data-i="${i}" style="width:70px;margin:0;padding:8px;text-align:center;" disabled>
+            </div>
+          `).join("") || `<div class="empty">No hay productos del desayunador cargados. Agregalos en la pestaña Productos.</div>`}
+        </div>
+        <label>Nota (opcional)</label>
+        <input type="text" id="pdNota" maxlength="60" placeholder="Ej: remito 1234, proveedor...">
+        <button class="btn btn-primary" id="pdSave">Registrar pedido</button>
+      </div>
+
+      <div class="card">
+        <h2>Pedidos vs. aperturas</h2>
+        <p style="color:var(--ink-soft);font-size:12px;margin-top:-8px;">
+          Lo que ingresó contra lo que se abrió en el mismo período, producto por producto.
+        </p>
+        <label>Período</label>
+        <select id="pdPeriod">
+          <option value="hoy" ${st.period==="hoy"?"selected":""}>Hoy</option>
+          <option value="7d" ${st.period==="7d"?"selected":""}>Últimos 7 días</option>
+          <option value="30d" ${st.period==="30d"?"selected":""}>Últimos 30 días</option>
+          <option value="mes" ${st.period==="mes"?"selected":""}>Este mes</option>
+          <option value="mesant" ${st.period==="mesant"?"selected":""}>Mes anterior</option>
+          <option value="todo" ${st.period==="todo"?"selected":""}>Todo el historial</option>
+          <option value="custom" ${st.period==="custom"?"selected":""}>Personalizado</option>
+        </select>
+        <div id="pdCustom" style="display:${st.period==="custom"?"block":"none"};">
+          <div class="filters" style="align-items:flex-end;">
+            <div style="flex:1;min-width:130px;"><label style="margin-bottom:4px;">Desde</label><input type="date" id="pdDesde" value="${esc(st.desde)}" style="margin-bottom:0;"></div>
+            <div style="flex:1;min-width:130px;"><label style="margin-bottom:4px;">Hasta</label><input type="date" id="pdHasta" value="${esc(st.hasta)}" style="margin-bottom:0;"></div>
+          </div>
+        </div>
+        <div id="pdCompare" style="margin-top:14px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>Pedidos registrados</h2>
+        <div id="pdList"></div>
+      </div>
+    `;
+
+    const q = sel => content.querySelector(sel);
+    const prods = desayunoProductos.slice().sort((a,b)=>a.name.localeCompare(b.name,"es",{sensitivity:"base"}));
+    const chks = Array.from(content.querySelectorAll(".pdChk"));
+    const qtyOf = i => content.querySelector(`.pdQty[data-i="${i}"]`);
+    chks.forEach(cb => {
+      cb.onchange = () => {
+        const inp = qtyOf(cb.dataset.i);
+        inp.disabled = !cb.checked;
+        if(cb.checked){ inp.focus(); inp.select(); }
+      };
+    });
+    q("#pdAll").onclick = () => chks.forEach(cb => { cb.checked = true; qtyOf(cb.dataset.i).disabled = false; });
+    q("#pdNone").onclick = () => chks.forEach(cb => { cb.checked = false; qtyOf(cb.dataset.i).disabled = true; });
+
+    q("#pdSave").onclick = async () => {
+      const dia = q("#pdDia").value;
+      if(!dia){ alert("Elegí el día en que ingresó el pedido."); return; }
+      const items = [];
+      for(const cb of chks){
+        if(!cb.checked) continue;
+        const raw = qtyOf(cb.dataset.i).value.trim();
+        if(!/^\d{1,4}$/.test(raw) || parseInt(raw,10) < 1){
+          alert(`Revisá la cantidad de "${prods[cb.dataset.i].name}": tiene que ser un número entero de 1 en adelante.`);
+          return;
+        }
+        items.push({ product: prods[cb.dataset.i].name, qty: parseInt(raw,10) });
+      }
+      if(!items.length){ alert("Tildá al menos un producto."); return; }
+      const btn = q("#pdSave");
+      btn.disabled = true;
+      try{
+        await addPedidoDesayuno(dia, items, q("#pdNota").value.trim());
+        showToast(`Pedido registrado (${items.length} producto${items.length===1?"":"s"})`, "ok");
+        chks.forEach(cb => { cb.checked = false; qtyOf(cb.dataset.i).disabled = true; qtyOf(cb.dataset.i).value = 1; });
+        q("#pdNota").value = "";
+      }catch(err){
+        alert("No se pudo guardar el pedido: " + (err.message || err));
+      }
+      btn.disabled = false;
+      draw();
+    };
+
+    q("#pdPeriod").onchange = () => {
+      st.period = q("#pdPeriod").value;
+      q("#pdCustom").style.display = st.period === "custom" ? "block" : "none";
+      draw();
+    };
+    q("#pdDesde").onchange = () => { st.desde = q("#pdDesde").value; draw(); };
+    q("#pdHasta").onchange = () => { st.hasta = q("#pdHasta").value; draw(); };
+
+    function getRange(){
+      if(st.period === "todo") return { desde:null, hasta:null };
+      return resolveDesayPeriod(st.period, st.desde, st.hasta);
+    }
+
+    function draw(){
+      const {desde, hasta} = getRange();
+      const inRange = ts => (desde === null || ts >= desde) && (hasta === null || ts <= hasta);
+      // El pedido se ubica al mediodía de su día, así cae siempre dentro del día elegido.
+      const pedidos = pedidosDesayuno
+        .filter(o => inRange(new Date(o.date + "T12:00:00").getTime()))
+        .sort((a,b) => b.date.localeCompare(a.date) || b.ts - a.ts);
+      const aps = aperturas.filter(a => inRange(a.ts));
+
+      const map = new Map();
+      const row = name => { if(!map.has(name)) map.set(name, { name, pedido:0, abierto:0 }); return map.get(name); };
+      desayunoProductos.forEach(p => row(p.name));
+      pedidos.forEach(o => (o.items||[]).forEach(it => { row(it.product).pedido += Number(it.qty) || 0; }));
+      aps.forEach(a => { row(a.product).abierto += 1; });
+      const rows = Array.from(map.values())
+        .filter(r => r.pedido > 0 || r.abierto > 0)
+        .sort((a,b) => a.name.localeCompare(b.name,"es",{sensitivity:"base"}));
+
+      const cmp = q("#pdCompare");
+      if(!rows.length){
+        cmp.innerHTML = `<div class="empty">No hay pedidos ni aperturas en este período.</div>`;
+      }else{
+        const totP = rows.reduce((s,r)=>s+r.pedido,0), totA = rows.reduce((s,r)=>s+r.abierto,0);
+        const diffHtml = d => d > 0 ? `<b style="color:var(--green);">+${d}</b>` : d < 0 ? `<b style="color:var(--red);">−${Math.abs(d)}</b>` : `<span style="color:var(--ink-soft);">0</span>`;
+        cmp.innerHTML = `
+          <div style="overflow-x:auto;">
+            <table>
+              <thead><tr><th>Producto</th><th>Pedido</th><th>Abierto</th><th>Diferencia</th></tr></thead>
+              <tbody>
+                ${rows.map(r => `<tr><td>${esc(r.name)}</td><td>${r.pedido}</td><td>${r.abierto}</td><td>${diffHtml(r.pedido - r.abierto)}</td></tr>`).join("")}
+                <tr><td><b>Total</b></td><td><b>${totP}</b></td><td><b>${totA}</b></td><td>${diffHtml(totP - totA)}</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p style="font-size:11px;color:var(--ink-soft);margin:10px 0 0;">
+            Diferencia = pedido − abierto. En verde, lo que ingresó y todavía no se abrió; en rojo, se abrió más de lo
+            que ingresó en este período (por ejemplo, stock de un pedido anterior). Para ver el saldo real, usá "Todo el historial".
+          </p>
+        `;
+      }
+
+      const list = q("#pdList");
+      list.innerHTML = pedidos.length ? pedidos.map(o => `
+        <div class="movrow" style="align-items:flex-start;gap:8px;">
+          <div>
+            <div><b>${fmtDayFull(o.date)}</b> · ${(o.items||[]).length} producto${(o.items||[]).length===1?"":"s"}</div>
+            <div class="meta">${(o.items||[]).map(it => `${esc(it.product)} ×${it.qty}`).join(", ")}${o.note ? " · " + esc(o.note) : ""}</div>
+          </div>
+          <button class="small-btn small-btn-danger" data-id="${esc(o.id)}" data-action="delPedido">Borrar</button>
+        </div>
+      `).join("") : `<div class="empty">No hay pedidos registrados en este período.</div>`;
+      Array.from(list.querySelectorAll("[data-action='delPedido']")).forEach(btn => {
+        btn.onclick = async () => {
+          const o = pedidosDesayuno.find(x => x.id === btn.dataset.id);
+          if(!confirm(`¿Está seguro que desea quitar el pedido del ${o ? fmtDayFull(o.date) : ""}?`)) return;
+          try{
+            await deletePedidoDesayuno(btn.dataset.id);
+            showToast("Pedido eliminado", "ok");
+          }catch(err){
+            alert("No se pudo borrar: " + (err.message || err));
+          }
+          draw();
+        };
+      });
+    }
+
     draw();
   }
 
