@@ -179,6 +179,13 @@
   .qty-wizard{display:flex;align-items:center;justify-content:center;gap:26px;margin:22px 0 8px;}
   .qty-btn{width:68px;height:68px;border-radius:50%;border:none;background:var(--grad-btn);color:#fff;font-size:34px;font-weight:800;cursor:pointer;box-shadow:var(--shadow-btn);font-family:inherit;line-height:1;}
   .qty-btn:active{transform:scale(.92);}
+  .pax-input{width:150px !important;min-width:0;padding:8px 6px !important;margin:0 !important;text-align:center;font-size:46px !important;font-weight:800;color:var(--violet-deep);font-family:"Poppins",sans-serif;background:#fff !important;border:2px solid var(--line) !important;border-radius:18px !important;-moz-appearance:textfield;}
+  .pax-input::-webkit-outer-spin-button,.pax-input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0;}
+  .pax-bar-row{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:12.5px;}
+  .pax-bar-lbl{flex:0 0 96px;font-weight:700;line-height:1.2;word-break:break-word;}
+  .pax-bar-track{flex:1;background:var(--bg);border-radius:10px;height:22px;overflow:hidden;}
+  .pax-bar-fill{height:100%;border-radius:10px;min-width:3px;}
+  .pax-bar-val{flex:0 0 58px;text-align:right;font-weight:800;color:var(--violet-deep);}
   .qty-btn:disabled{opacity:.4;}
   .qty-display{min-width:90px;text-align:center;font-size:48px;font-weight:800;color:var(--violet-deep);font-family:"Poppins",sans-serif;}
 
@@ -261,7 +268,8 @@
     {name:"Productos de limpieza"},
     {name:"Bebidas"},
     {name:"Mantenimiento"},
-    {name:"Desayunador"}
+    {name:"Desayunador"},
+    {name:"Pasajeros"}
   ];
 
   const DEFAULT_CLEANING = [
@@ -372,7 +380,7 @@
   let employees = [];
   let products = [];
   let categories = [];
-  let config = { adminPin: "1982", stock: {} };
+  let config = { adminPin: "1982", stock: {}, capacidad: 0 };
   let movements = [];
   // Lista configurable de productos del Desayunador y el historial de
   // aperturas registradas. A diferencia de "movements" (que se carga solo
@@ -382,6 +390,11 @@
   // necesitan poder calcular la primera apertura de siempre.
   let desayunoProductos = [];
   let aperturas = [];
+  // Cantidad de pasajeros por día. Un documento por día, con el id igual a
+  // la fecha (YYYY-MM-DD, hora local): así cargar de nuevo el mismo día
+  // reemplaza el valor en vez de duplicarlo. El volumen es mínimo (1 por día).
+  let pasajeros = [];
+  const PASAJEROS_CAT = "Pasajeros";
   let deletedStats = {};
   let deletedStatsLoaded = false; // recién se trae de Firestore cuando hace falta (pestaña Estadísticas)
   // Solo se cargan los movimientos de los últimos N días al arrancar (ver
@@ -421,6 +434,10 @@
   let comentarioValue = ""; // comentario obligatorio una vez elegida el área, para Bebidas
   let lastMovSuccess = false;
   let lastAperturaSuccess = false;
+  let lastPaxSuccess = false;
+  let paxValue = null; // valor en pantalla en la carga de pasajeros (null = tomar el de hoy)
+  // Filtros de Admin > Pasajeros (se conservan al re-dibujar la pantalla).
+  let paxAdmin = { period:"semana", dia:"", desde:"", hasta:"", cats:null, scale:"abs" };
 
   // Manejo del botón/gesto "atrás" del celular dentro del asistente de
   // retiro: si estás avanzado (producto/cantidad/lista), atrás te lleva
@@ -451,6 +468,7 @@
     if(c.includes("bebida")) return "🥤";
     if(c.includes("mantenimiento")) return "🔧";
     if(c.includes("desayun")) return "🥐";
+    if(c.includes("pasajer")) return "🧳";
     if(c.includes("aliment") || c.includes("comida")) return "🍽️";
     if(c.includes("papel") || c.includes("higien")) return "🧻";
     return "📦";
@@ -1040,11 +1058,11 @@
       let loadedCategories;
       let categoriesNeedSave = !configSnap.exists;
       if(!configSnap.exists){
-        config = { adminPin: "1982", stock: {} };
+        config = { adminPin: "1982", stock: {}, capacidad: 0 };
         loadedCategories = DEFAULT_CATEGORIES.map(c=>({...c}));
       }else{
         const data = configSnap.data();
-        config = { adminPin: data.adminPin || "1982", stock: data.stock || {} };
+        config = { adminPin: data.adminPin || "1982", stock: data.stock || {}, capacidad: Number(data.capacidad) || 0 };
         if(data.categories && data.categories.length){
           // Compatibilidad: si vienen como strings (formato muy viejo),
           // migrarlas al formato legado {name, roles} usando el mapeo fijo.
@@ -1060,6 +1078,13 @@
       // acceso tal cual era antes) para que el asistente normal la muestre.
       if(!loadedCategories.some(c=>c.name==="Desayunador")){
         loadedCategories.push({name:"Desayunador", roles:["Desayunador"]});
+        categoriesNeedSave = true;
+      }
+      // Migración: instalaciones anteriores a la categoría "Pasajeros". Se
+      // agrega una vez; después hay que asignarla a los empleados que
+      // carguen el dato, en la pestaña Empleados.
+      if(!loadedCategories.some(c=>c.name===PASAJEROS_CAT)){
+        loadedCategories.push({name:PASAJEROS_CAT});
         categoriesNeedSave = true;
       }
 
@@ -1133,17 +1158,19 @@
   // mensaje de carga (ver whenBackgroundDataReady).
   async function loadBackgroundData(){
     const cutoffTs = Date.now() - RECENT_MOVEMENTS_DAYS * 24 * 60 * 60 * 1000;
-    const [prodSnap, movSnap, desayProdSnap, aperturasSnap, seededFlags] = await Promise.all([
+    const [prodSnap, movSnap, desayProdSnap, aperturasSnap, paxSnap, seededFlags] = await Promise.all([
       db.collection("products").get(),
       db.collection("movements").where("ts", ">=", cutoffTs).get(),
       db.collection("desayunoProductos").get(),
       db.collection("aperturas").get(),
+      db.collection("pasajeros").get(),
       getSeededFlags()
     ]);
     products = prodSnap.docs.map(d => ({ id: d.id, ...d.data() }));
     movements = movSnap.docs.map(d => ({ id: d.id, ...d.data() }));
     movementsLoadedSinceTs = cutoffTs;
     aperturas = aperturasSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+    pasajeros = paxSnap.docs.map(d => ({ ...d.data(), id: d.id }));
 
     if(!seededFlags.desayuno && desayProdSnap.empty){
       desayunoProductos = await seedCollection("desayunoProductos", "desay", DEFAULT_DESAYUNO,
@@ -1215,7 +1242,7 @@
 
   async function saveConfig(){
     await db.collection("meta").doc("config").set({
-      adminPin: config.adminPin, stock: config.stock, categories
+      adminPin: config.adminPin, stock: config.stock, capacidad: config.capacidad || 0, categories
     });
   }
 
@@ -1315,6 +1342,25 @@
   async function deleteDesayunoProducto(id){
     await db.collection("desayunoProductos").doc(id).delete();
     desayunoProductos = desayunoProductos.filter(p => p.id !== id);
+  }
+  // --- Pasajeros: un registro por día (id = fecha local YYYY-MM-DD). ---
+  function todayKey(){ return toDateInputValue(new Date()); }
+  function getPasajerosDia(key){ return pasajeros.find(p => p.id === key) || null; }
+  function fmtDayFull(k){ const p = String(k).split("-"); return `${p[2]}/${p[1]}/${p[0]}`; }
+  function fmtNum(n, dec){
+    return Number(n).toLocaleString("es-AR", { maximumFractionDigits: dec == null ? 0 : dec, minimumFractionDigits: 0 });
+  }
+  async function savePasajeros(dateKey, count, who){
+    const data = { date: dateKey, count, employeeId: who.id, employeeName: who.name, ts: Date.now() };
+    await db.collection("pasajeros").doc(dateKey).set(data);
+    const rec = { ...data, id: dateKey };
+    const idx = pasajeros.findIndex(p => p.id === dateKey);
+    if(idx >= 0) pasajeros[idx] = rec; else pasajeros.push(rec);
+    return rec;
+  }
+  async function deletePasajeros(dateKey){
+    await db.collection("pasajeros").doc(dateKey).delete();
+    pasajeros = pasajeros.filter(p => p.id !== dateKey);
   }
   // Registra una apertura: guarda automáticamente quién la hizo, la categoría
   // y la fecha/hora exacta (ts = Date.now()), igual que un movimiento normal.
@@ -1537,13 +1583,16 @@
     if(!selectedCategory || !allowedCats.includes(selectedCategory)) selectedCategory = null;
 
     if(formStep === "producto" && !selectedCategory) formStep = "categoria";
-    if(formStep === "cantidad" && !selectedProductId) formStep = "categoria";
+    // "Pasajeros" no tiene productos: va directo a la pantalla de carga del día.
+    const esPax = selectedCategory === PASAJEROS_CAT;
+    if(esPax && formStep === "producto") formStep = "cantidad";
+    if(formStep === "cantidad" && !selectedProductId && !esPax) formStep = "categoria";
 
     // Los pasos "producto" y "lista" necesitan products/movements, que se
     // cargan en segundo plano (ver loadBackgroundData). Si el empleado
     // llega hasta acá antes de que termine esa carga (muy rápido tocando
     // botones), se espera con un cartel en vez de mostrar datos a medias.
-    if((formStep === "producto" || formStep === "lista") && !backgroundDataReady){
+    if((formStep === "producto" || formStep === "lista" || (formStep === "cantidad" && esPax)) && !backgroundDataReady){
       app.innerHTML = `
         ${topbarWizard("Un momento...")}
         <section><div class="card"><div class="empty">Cargando productos y movimientos...</div></div></section>
@@ -1584,7 +1633,12 @@
       b.onclick = () => {
         selectedCategory = b.dataset.cat;
         selectedProductId = null;
-        formStep = "producto";
+        if(selectedCategory === PASAJEROS_CAT){
+          paxValue = null;
+          formStep = "cantidad";
+        }else{
+          formStep = "producto";
+        }
         render();
       };
     });
@@ -1639,6 +1693,7 @@
   // renderFormConfirmarApertura, que solo pide confirmar el producto.
   function renderFormCantidad(){
     if(selectedCategory === "Desayunador"){ renderFormConfirmarApertura(); return; }
+    if(selectedCategory === PASAJEROS_CAT){ renderFormPasajeros(); return; }
     const prod = products.find(p=>p.id===selectedProductId);
     if(!prod){ formStep = "categoria"; render(); return; }
     const esBebidas = prod.category === "Bebidas";
@@ -1802,6 +1857,7 @@
   // (ver renderFormListaAperturas).
   function renderFormLista(){
     if(selectedCategory === "Desayunador"){ renderFormListaAperturas(); return; }
+    if(selectedCategory === PASAJEROS_CAT){ renderFormListaPasajeros(); return; }
     const misMovs = getMisMovs();
     const showSuccess = lastMovSuccess;
     lastMovSuccess = false;
@@ -1862,6 +1918,109 @@
         window.__misMovsTimer = setTimeout(() => { if(view==="form" && formStep==="lista") render(); }, msRestantes + 500);
       }
     }
+  }
+
+  // Variante Pasajeros: una sola pantalla para cargar cuántos pasajeros hay
+  // HOY. Si ya había un número cargado, aparece precargado y al confirmar
+  // se reemplaza (no se duplica: hay un único registro por día).
+  function renderFormPasajeros(){
+    const hoy = todayKey();
+    const reg = getPasajerosDia(hoy);
+    if(paxValue === null) paxValue = reg ? reg.count : 0;
+    const horaReg = reg ? new Date(reg.ts).toLocaleTimeString("es-AR",{hour:"2-digit",minute:"2-digit"}) : "";
+    app.innerHTML = `
+      ${topbarWizard("Pasajeros")}
+      <section>
+        <button type="button" class="wizard-back" id="backToCat">← Volver a categorías</button>
+        <div class="card" style="text-align:center;">
+          <h2 style="font-size:20px;text-align:center;margin-bottom:4px;">¿Cuántos pasajeros hay hoy?</h2>
+          <p style="margin:0 0 4px;font-size:13px;color:var(--ink-soft);font-weight:600;">${esc((f => f.charAt(0).toUpperCase() + f.slice(1))(new Date().toLocaleDateString("es-AR",{weekday:"long",day:"numeric",month:"long"})))}</p>
+          ${reg ? `<div class="msg info" style="margin-top:12px;">Hoy ya hay <b>${reg.count}</b> cargados (${esc(reg.employeeName||"")}, ${horaReg}). Si registrás otro número, se reemplaza.</div>` : ""}
+          <div class="qty-wizard" style="gap:14px;">
+            <button type="button" class="qty-btn" id="paxMinus">−</button>
+            <input type="number" inputmode="numeric" min="0" max="9999" step="1" id="paxInput" class="pax-input" value="${esc(paxValue)}">
+            <button type="button" class="qty-btn" id="paxPlus">+</button>
+          </div>
+        </div>
+        <button type="button" class="confirm-giant" id="confirmPaxBtn">REGISTRAR PASAJEROS</button>
+        <div id="confirmMsg" style="padding:0 20px;"></div>
+      </section>
+    `;
+    document.getElementById("logoutBtn").onclick = doLogout;
+    document.getElementById("backToCat").onclick = () => { formStep = "categoria"; render(); };
+    const inp = document.getElementById("paxInput");
+    const minus = document.getElementById("paxMinus");
+    const current = () => { const v = parseInt(inp.value, 10); return isNaN(v) ? 0 : v; };
+    const sync = () => { paxValue = inp.value; minus.disabled = current() <= 0; };
+    inp.oninput = sync;
+    document.getElementById("paxPlus").onclick = () => { inp.value = Math.min(9999, current() + 1); sync(); };
+    minus.onclick = () => { inp.value = Math.max(0, current() - 1); sync(); };
+    sync();
+
+    document.getElementById("confirmPaxBtn").onclick = async () => {
+      const btn = document.getElementById("confirmPaxBtn");
+      const msg = document.getElementById("confirmMsg");
+      const raw = inp.value.trim();
+      if(!/^\d{1,4}$/.test(raw)){
+        msg.innerHTML = `<div class="msg error">Escribí un número entero de pasajeros (0 o más).</div>`;
+        return;
+      }
+      const n = parseInt(raw, 10);
+      if(n === 0 && !confirm("¿Confirmás que hoy hay 0 pasajeros?")) return;
+      btn.disabled = true;
+      btn.textContent = "Guardando...";
+      try{
+        await savePasajeros(todayKey(), n, { id: currentUser.id, name: currentUser.name });
+        btn.classList.add("done");
+        btn.textContent = "✓ REGISTRADO";
+        showToast(`Pasajeros de hoy: ${n}`, "ok");
+      }catch(err){
+        msg.innerHTML = `<div class="msg error">No se pudo guardar: ${esc(err.message||err)}</div>`;
+        btn.disabled = false;
+        btn.textContent = "REGISTRAR PASAJEROS";
+        return;
+      }
+      setTimeout(() => {
+        paxValue = null;
+        lastPaxSuccess = true;
+        formStep = "lista";
+        render();
+      }, 700);
+    };
+  }
+
+  // Variante Pasajeros de la pantalla final: muestra el número de hoy y los
+  // últimos días cargados, con acceso rápido para corregirlo.
+  function renderFormListaPasajeros(){
+    const showSuccess = lastPaxSuccess;
+    lastPaxSuccess = false;
+    const reg = getPasajerosDia(todayKey());
+    const ultimos = pasajeros.slice().sort((a,b)=> b.id.localeCompare(a.id)).slice(0,7);
+    app.innerHTML = `
+      ${topbarWizard("Pasajeros")}
+      <section>
+        ${showSuccess ? `<div class="success-banner">✓ Listo, pasajeros registrados</div>` : ""}
+        <div class="card" style="text-align:center;">
+          <p style="margin:0;font-size:13px;color:var(--ink-soft);font-weight:700;">Pasajeros de hoy</p>
+          <div style="font-family:'Poppins',sans-serif;font-size:56px;font-weight:800;color:var(--violet-deep);line-height:1.1;margin:6px 0;">${reg ? reg.count : "—"}</div>
+          ${reg ? `<p style="margin:0;font-size:12px;color:var(--ink-soft);">Cargado por ${esc(reg.employeeName||"")} a las ${new Date(reg.ts).toLocaleTimeString("es-AR",{hour:"2-digit",minute:"2-digit"})}</p>` : `<p style="margin:0;font-size:12.5px;color:var(--ink-soft);">Todavía no se cargó el número de hoy.</p>`}
+        </div>
+        <button type="button" class="btn btn-primary" id="paxEditBtn" style="margin-bottom:12px;">${reg ? "Corregir el número de hoy" : "Cargar pasajeros de hoy"}</button>
+        <button type="button" class="btn btn-secondary" id="paxBackCat" style="margin-bottom:16px;">Volver a categorías</button>
+        <div class="card">
+          <h2>Últimos días cargados</h2>
+          ${ultimos.length ? ultimos.map(p => `
+            <div class="movrow">
+              <div><div>${fmtDayFull(p.id)}</div><div class="meta">${esc(p.employeeName||"")}</div></div>
+              <div class="qty" style="color:var(--violet-deep);">${p.count}</div>
+            </div>
+          `).join("") : `<div class="empty">Todavía no hay días cargados.</div>`}
+        </div>
+      </section>
+    `;
+    document.getElementById("logoutBtn").onclick = doLogout;
+    document.getElementById("paxEditBtn").onclick = () => { paxValue = null; formStep = "cantidad"; render(); };
+    document.getElementById("paxBackCat").onclick = () => { selectedCategory = null; formStep = "categoria"; render(); };
   }
 
   // Paso 5 (variante Desayunador): en vez de movimientos, lista de aperturas
@@ -1989,6 +2148,7 @@
           <button data-tab="productos" class="${adminTab==='productos'?'active':''}">Productos</button>
           <button data-tab="empleados" class="${adminTab==='empleados'?'active':''}">Empleados</button>
           <button data-tab="desayunador" class="${adminTab==='desayunador'?'active':''}">Desayunador</button>
+          <button data-tab="pasajeros" class="${adminTab==='pasajeros'?'active':''}">Pasajeros</button>
         </div>
         <div id="adminContent"></div>
       </section>
@@ -2061,12 +2221,13 @@
     if(adminTab === "productos") renderAdminProductos(content);
     if(adminTab === "empleados") renderAdminEmpleados(content);
     if(adminTab === "desayunador") renderAdminDesayunador(content);
+    if(adminTab === "pasajeros") renderAdminPasajeros(content);
   }
 
   function renderAdminMovimientos(content){
     let editingMovId = null;
     const empOptions = ["Todos", ...new Set(movements.map(m=>m.employeeName))];
-    const catOptions = ["Todas", ...categories.map(c=>c.name)];
+    const catOptions = ["Todas", ...categories.filter(c=>c.name!==PASAJEROS_CAT).map(c=>c.name)];
     content.innerHTML = `
       <div class="card">
         <div class="filters">
@@ -2247,7 +2408,7 @@
 
   function renderAdminResumen(content){
     const empOptions = ["Todos", ...new Set(movements.map(m=>m.employeeName))];
-    const catOptions = ["Todas", ...categories.map(c=>c.name)];
+    const catOptions = ["Todas", ...categories.filter(c=>c.name!==PASAJEROS_CAT).map(c=>c.name)];
     content.innerHTML = `
       <div class="card">
         <h2>Resumen de productos retirados</h2>
@@ -2495,7 +2656,7 @@
     // a "products"). Por eso se la excluye de los selectores de esta sección,
     // para no ofrecer un lugar donde cargar un producto que después no se
     // vería en el asistente del empleado.
-    const catsForProductos = categories.filter(c => c.name !== "Desayunador");
+    const catsForProductos = categories.filter(c => c.name !== "Desayunador" && c.name !== PASAJEROS_CAT);
     content.innerHTML = `
       <div class="card">
         <h2>Categorías</h2>
@@ -2545,7 +2706,9 @@
     function drawCats(){
       document.getElementById("catList").innerHTML = categories.map((c,i)=>{
         const esDesayunador = c.name === "Desayunador";
-        const subsHtml = esDesayunador ? "" : `
+        const esPasajeros = c.name === PASAJEROS_CAT;
+        const esFija = esDesayunador || esPasajeros;
+        const subsHtml = esFija ? "" : `
           <div style="order:5;flex:1 1 100%;margin-left:12px;padding-left:10px;border-left:3px solid var(--line);">
             ${(c.subcategorias||[]).map((sc,j)=>`
               <div class="emp-row" style="border-bottom:none;margin-bottom:8px;padding-bottom:0;">
@@ -2560,9 +2723,10 @@
           </div>`;
         return `
         <div class="emp-row">
-          <input type="text" value="${esc(c.name)}" data-idx="${i}" class="catName" ${esDesayunador?"disabled title=\"Esta categoría es fija: sus productos se administran en la pestaña Desayunador\"":""}>
-          ${esDesayunador ? `` : `<button class="small-btn" data-idx="${i}" data-action="delCat">Quitar</button>`}
+          <input type="text" value="${esc(c.name)}" data-idx="${i}" class="catName" ${esFija?"disabled title=\"Esta categoría es fija: sus productos se administran en la pestaña Desayunador\"":""}>
+          ${esFija ? `` : `<button class="small-btn" data-idx="${i}" data-action="delCat">Quitar</button>`}
           ${esDesayunador ? `<div style="order:5;flex:1 1 100%;font-size:11.5px;color:var(--ink-soft);margin-top:2px;">Sus productos se cargan en la pestaña "Desayunador", no acá.</div>` : ""}
+          ${esPasajeros ? `<div style="order:5;flex:1 1 100%;font-size:11.5px;color:var(--ink-soft);margin-top:2px;">Categoría fija: solo sirve para cargar cuántos pasajeros hay por día. Sus estadísticas están en la pestaña "Pasajeros".</div>` : ""}
           ${subsHtml}
         </div>
       `;
@@ -2676,7 +2840,7 @@
           <input type="text" value="${esc(p.name)}" data-id="${esc(p.id)}" class="prodName">
           <input type="text" value="${esc(p.medida)}" data-id="${esc(p.id)}" class="prodMedida" style="max-width:70px;">
           <select data-id="${esc(p.id)}" class="prodCat">
-            ${categories.map(c=>`<option value="${esc(c.name)}" ${c.name===p.category?"selected":""}>${esc(c.name)}</option>`).join("")}
+            ${categories.filter(c=>c.name!==PASAJEROS_CAT).map(c=>`<option value="${esc(c.name)}" ${c.name===p.category?"selected":""}>${esc(c.name)}</option>`).join("")}
           </select>
           ${getSubcats(p.category).length ? `<select data-id="${esc(p.id)}" class="prodSub">${subOptionsHtml(p.category, p.subcategory)}</select>` : ``}
           <button class="small-btn" data-id="${esc(p.id)}" data-action="delProd">Quitar</button>
@@ -2898,6 +3062,397 @@
       await saveConfig();
       alert("PIN de administrador actualizado.");
     };
+  }
+
+  // =======================================================================
+  // ADMIN > PASAJEROS — ocupación del hotel y comparación contra el consumo
+  // de cada categoría (retiros de stock y aperturas del desayunador).
+  // =======================================================================
+  const PAX_COLOR = "#1E4FB0";
+  const PAX_SERIES_PALETTE = ["#E4483B","#0F9D75","#B8760A","#8E44AD","#127C8A","#C2185B","#5D6B85","#D98324","#2F8F46"];
+
+  // Período elegido en la pestaña -> {desde, hasta} en ms (hora local).
+  function resolvePaxPeriod(st){
+    if(st.period === "hoy") return resolveDesayPeriod("hoy");
+    if(st.period === "dia") return st.dia ? resolveDesayPeriod("custom", st.dia, st.dia) : { desde:null, hasta:null };
+    if(st.period === "semana") return resolveGraficoPeriod("semana");
+    if(st.period === "mes") return resolveGraficoPeriod("mes");
+    if(st.period === "mesant") return resolveDesayPeriod("mesant");
+    return resolveDesayPeriod("custom", st.desde, st.hasta);
+  }
+
+  // Gráfico combinado: los pasajeros van en barras y cada categoría en una
+  // línea, todo en el mismo eje (cantidades reales) o, con normalized=true,
+  // cada serie contra su propio máximo (para comparar la forma/tendencia).
+  function buildPaxChartSVG(buckets, paxVals, series, normalized){
+    const W = 420, H = 300, ML = 34, MR = 8, MT = 20, MB = 28;
+    const plotW = W-ML-MR, plotH = H-MT-MB, n = buckets.length;
+    const maxOf = arr => arr.reduce((m,v) => (v != null && v > m) ? v : m, 0);
+    const absMax = niceMax(Math.max(1, maxOf(paxVals), ...series.map(s => maxOf(s.values))));
+    const scaleFor = vals => normalized ? (maxOf(vals) || 1) : absMax;
+    const slot = plotW / n;
+    const xFor = i => ML + slot * (i + 0.5);
+    const yFor = (v, max) => MT + plotH - (Math.min(v, max) / max) * plotH;
+
+    let grid = "", gridLabels = "";
+    for(let g = 0; g <= 4; g++){
+      const y = MT + plotH - plotH * g / 4;
+      grid += `<line x1="${ML}" y1="${y.toFixed(1)}" x2="${W-MR}" y2="${y.toFixed(1)}" stroke="#DCE3F0" stroke-width="1"/>`;
+      const lbl = normalized ? `${g*25}%` : fmtNum(absMax * g / 4, 1);
+      gridLabels += `<text x="${ML-8}" y="${(y+4).toFixed(1)}" text-anchor="end" font-size="11" fill="#5D6B85" font-family="inherit">${lbl}</text>`;
+    }
+    const labelEvery = Math.max(1, Math.ceil(n / 6));
+    let xLabels = "";
+    buckets.forEach((b,i) => {
+      if(i % labelEvery === 0 || i === n-1){
+        xLabels += `<text x="${xFor(i).toFixed(1)}" y="${H-8}" text-anchor="middle" font-size="10.5" fill="#5D6B85" font-family="inherit">${esc(fmtBucketLabel(b.label))}</text>`;
+      }
+    });
+
+    let bars = "";
+    const paxMax = scaleFor(paxVals);
+    const barW = Math.min(34, slot * 0.64);
+    paxVals.forEach((v,i) => {
+      if(v == null) return;
+      const y = yFor(v, paxMax);
+      const h = Math.max(0, MT + plotH - y);
+      bars += `<rect x="${(xFor(i) - barW/2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${PAX_COLOR}" fill-opacity="0.28" stroke="${PAX_COLOR}" stroke-opacity="0.6"/>`;
+      if(n <= 14){
+        bars += `<text x="${xFor(i).toFixed(1)}" y="${(y-4).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="700" fill="${PAX_COLOR}" font-family="inherit">${fmtNum(v,1)}</text>`;
+      }
+    });
+
+    let lines = "";
+    series.forEach(s => {
+      const max = scaleFor(s.values);
+      const pts = s.values.map((v,i) => `${xFor(i).toFixed(1)},${yFor(v, max).toFixed(1)}`);
+      lines += `<path d="M${pts.join(" L")}" fill="none" stroke="${s.color}" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>`;
+      if(n <= 31){
+        s.values.forEach((v,i) => { lines += `<circle cx="${xFor(i).toFixed(1)}" cy="${yFor(v, max).toFixed(1)}" r="3.4" fill="#fff" stroke="${s.color}" stroke-width="2"/>`; });
+      }
+    });
+
+    return `
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;" xmlns="http://www.w3.org/2000/svg">
+        ${grid}${bars}${lines}${gridLabels}${xLabels}
+      </svg>
+    `;
+  }
+
+  function renderAdminPasajeros(content){
+    const st = paxAdmin;
+    const catNames = categories.filter(c => c.name !== PASAJEROS_CAT).map(c => c.name);
+    if(!st.cats) st.cats = catNames.slice();
+    st.cats = st.cats.filter(n => catNames.includes(n));
+    if(!st.dia) st.dia = todayKey();
+    const colorFor = name => PAX_SERIES_PALETTE[Math.max(0, catNames.indexOf(name)) % PAX_SERIES_PALETTE.length];
+    const unitFor = name => name === "Desayunador" ? "aperturas" : "retiros";
+
+    content.innerHTML = `
+      <div class="card">
+        <h2>Pasajeros · Ocupación</h2>
+        <p style="color:var(--ink-soft);font-size:12px;margin-top:-8px;">
+          Cantidad de pasajeros cargada por día y comparación con lo que se retiró de cada categoría en el mismo período.
+        </p>
+        <label>Período</label>
+        <select id="pxPeriod">
+          <option value="hoy" ${st.period==="hoy"?"selected":""}>Hoy</option>
+          <option value="dia" ${st.period==="dia"?"selected":""}>Un día a elegir</option>
+          <option value="semana" ${st.period==="semana"?"selected":""}>Semana (actual)</option>
+          <option value="mes" ${st.period==="mes"?"selected":""}>Mes (actual)</option>
+          <option value="mesant" ${st.period==="mesant"?"selected":""}>Mes anterior</option>
+          <option value="custom" ${st.period==="custom"?"selected":""}>Personalizado</option>
+        </select>
+        <div id="pxDiaBlock" style="display:${st.period==="dia"?"block":"none"};">
+          <label>Día</label>
+          <input type="date" id="pxDia" value="${esc(st.dia)}">
+        </div>
+        <div id="pxCustomBlock" style="display:${st.period==="custom"?"block":"none"};">
+          <div class="filters" style="align-items:flex-end;">
+            <div style="flex:1;min-width:130px;"><label style="margin-bottom:4px;">Desde</label><input type="date" id="pxDesde" value="${esc(st.desde)}" style="margin-bottom:0;"></div>
+            <div style="flex:1;min-width:130px;"><label style="margin-bottom:4px;">Hasta</label><input type="date" id="pxHasta" value="${esc(st.hasta)}" style="margin-bottom:0;"></div>
+          </div>
+        </div>
+        <label style="margin-top:14px;">Categorías a comparar con los pasajeros</label>
+        <div class="multiselect-checks">
+          ${catNames.map(n => `
+            <label class="multiselect-check">
+              <input type="checkbox" class="pxCat" value="${esc(n)}" ${st.cats.includes(n)?"checked":""}>
+              <span style="width:9px;height:9px;border-radius:50%;display:inline-block;background:${colorFor(n)};"></span>
+              ${esc(n)}
+            </label>
+          `).join("") || `<span style="font-size:12px;color:var(--ink-soft);">No hay categorías para comparar.</span>`}
+        </div>
+      </div>
+      <div id="pxStats"></div>
+      <div class="card" id="pxCompareCard"></div>
+      <div class="card" id="pxChartCard" style="display:none;">
+        <h2>Evolución en el tiempo</h2>
+        <label>Escala</label>
+        <select id="pxScale">
+          <option value="abs" ${st.scale==="abs"?"selected":""}>Cantidades reales (mismo eje)</option>
+          <option value="norm" ${st.scale==="norm"?"selected":""}>Cada serie en su propia escala (tendencias)</option>
+        </select>
+        <div id="pxChartWrap"></div>
+        <p id="pxChartNote" style="font-size:11px;color:var(--ink-soft);margin:8px 0 0;"></p>
+        <div id="pxLegend" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+      <div class="card">
+        <h2>Registros de pasajeros</h2>
+        <p style="color:var(--ink-soft);font-size:12px;margin-top:-8px;">Días del período elegido. Podés cargar o corregir un día puntual.</p>
+        <div class="filters" style="align-items:flex-end;">
+          <div style="flex:1 1 100%;"><label style="margin-bottom:4px;">Día</label><input type="date" id="pxEditDia" value="${todayKey()}" style="margin-bottom:0;"></div>
+          <div style="flex:1;min-width:100px;"><label style="margin-bottom:4px;">Pasajeros</label><input type="number" inputmode="numeric" min="0" max="9999" id="pxEditCount" style="margin-bottom:0;"></div>
+          <button class="small-btn" id="pxEditSave">Guardar</button>
+        </div>
+        <div style="max-height:300px;overflow:auto;margin-top:10px;">
+          <table>
+            <thead><tr><th>Fecha</th><th>Pasajeros</th><th>Cargó</th><th></th></tr></thead>
+            <tbody id="pxTbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Capacidad del hotel</h2>
+        <p style="color:var(--ink-soft);font-size:12px;margin-top:-8px;">Opcional. Con la cantidad máxima de pasajeros que entran en el hotel se calcula el porcentaje de ocupación.</p>
+        <div class="filters" style="align-items:flex-end;">
+          <div style="flex:1;min-width:130px;"><label style="margin-bottom:4px;">Capacidad (pasajeros)</label><input type="number" inputmode="numeric" min="0" max="9999" id="pxCap" value="${config.capacidad||""}" placeholder="Ej: 120" style="margin-bottom:0;"></div>
+          <button class="small-btn" id="pxCapSave">Guardar</button>
+        </div>
+      </div>
+    `;
+
+    const q = sel => content.querySelector(sel);
+    const periodSel = q("#pxPeriod");
+    periodSel.onchange = () => {
+      st.period = periodSel.value;
+      q("#pxDiaBlock").style.display = st.period === "dia" ? "block" : "none";
+      q("#pxCustomBlock").style.display = st.period === "custom" ? "block" : "none";
+      draw();
+    };
+    q("#pxDia").onchange = () => { st.dia = q("#pxDia").value; draw(); };
+    q("#pxDesde").onchange = () => { st.desde = q("#pxDesde").value; draw(); };
+    q("#pxHasta").onchange = () => { st.hasta = q("#pxHasta").value; draw(); };
+    q("#pxScale").onchange = () => { st.scale = q("#pxScale").value; draw(); };
+    Array.from(content.querySelectorAll(".pxCat")).forEach(cb => {
+      cb.onchange = () => { st.cats = Array.from(content.querySelectorAll(".pxCat")).filter(x => x.checked).map(x => x.value); draw(); };
+    });
+
+    q("#pxEditSave").onclick = async () => {
+      const dia = q("#pxEditDia").value;
+      const raw = q("#pxEditCount").value.trim();
+      if(!dia){ alert("Elegí el día."); return; }
+      if(!/^\d{1,4}$/.test(raw)){ alert("Escribí un número entero de pasajeros (0 o más)."); return; }
+      const existente = getPasajerosDia(dia);
+      if(existente && !confirm(`El ${fmtDayFull(dia)} ya tiene ${existente.count} pasajeros cargados. ¿Reemplazarlo por ${raw}?`)) return;
+      try{
+        await savePasajeros(dia, parseInt(raw,10), { id:"admin", name:"Administración" });
+        q("#pxEditCount").value = "";
+        showToast("Pasajeros guardados", "ok");
+      }catch(err){
+        alert("No se pudo guardar: " + (err.message || err));
+        return;
+      }
+      draw();
+    };
+    q("#pxCapSave").onclick = async () => {
+      const raw = q("#pxCap").value.trim();
+      if(raw !== "" && !/^\d{1,4}$/.test(raw)){ alert("Escribí un número entero (o dejalo vacío para no usar la capacidad)."); return; }
+      config.capacidad = raw === "" ? 0 : parseInt(raw,10);
+      try{
+        await saveConfig();
+        showToast("Capacidad guardada", "ok");
+      }catch(err){
+        alert("No se pudo guardar: " + (err.message || err));
+        return;
+      }
+      draw();
+    };
+
+    let drawToken = 0;
+    async function draw(){
+      const token = ++drawToken;
+      const statsEl = q("#pxStats"), cmpEl = q("#pxCompareCard"), chartCard = q("#pxChartCard"), tbody = q("#pxTbody");
+      const {desde, hasta} = resolvePaxPeriod(st);
+      if(desde === null || hasta === null){
+        statsEl.innerHTML = ""; chartCard.style.display = "none"; tbody.innerHTML = "";
+        cmpEl.innerHTML = `<div class="empty">Elegí ${st.period==="dia" ? "el día" : "las dos fechas del período"} para ver las estadísticas.</div>`;
+        return;
+      }
+      const days = buildDayList(desde, hasta);
+      if(!days.length){
+        statsEl.innerHTML = ""; chartCard.style.display = "none"; tbody.innerHTML = "";
+        cmpEl.innerHTML = `<div class="empty">El rango de fechas elegido no es válido.</div>`;
+        return;
+      }
+      // Los movimientos se cargan solo de los últimos días al arrancar; si el
+      // período es más viejo, se trae el tramo que falta bajo demanda.
+      try{
+        await ensureMovementsLoadedFrom(desde);
+      }catch(err){
+        showToast("No se pudo traer el historial completo de movimientos.", "error");
+      }
+      if(token !== drawToken) return;
+
+      const single = days.length === 1;
+      const daySet = new Set(days);
+
+      // --- Pasajeros por día ---
+      const paxByDay = {};
+      pasajeros.forEach(p => { if(daySet.has(p.id)) paxByDay[p.id] = Number(p.count) || 0; });
+      const paxDays = days.filter(d => paxByDay[d] !== undefined);
+      const paxTotal = paxDays.reduce((sum,d) => sum + paxByDay[d], 0);
+      const paxAvg = paxDays.length ? paxTotal / paxDays.length : null;
+      let maxDay = null, minDay = null;
+      paxDays.forEach(d => {
+        if(maxDay === null || paxByDay[d] > paxByDay[maxDay]) maxDay = d;
+        if(minDay === null || paxByDay[d] < paxByDay[minDay]) minDay = d;
+      });
+      const cap = Number(config.capacidad) || 0;
+      const pct = v => `${fmtNum(v / cap * 100, 0)}%`;
+      const hoyReg = getPasajerosDia(todayKey());
+
+      // --- Consumo por categoría y por día ---
+      const byCat = {};
+      catNames.forEach(n => { byCat[n] = {}; });
+      movements.forEach(m => {
+        if(m.deleted || m.ts < desde || m.ts > hasta || !byCat[m.category] || m.category === "Desayunador") return;
+        const k = toDateInputValue(new Date(m.ts));
+        byCat[m.category][k] = (byCat[m.category][k] || 0) + (Number(m.qty) || 0);
+      });
+      if(byCat["Desayunador"]){
+        aperturas.forEach(a => {
+          if(a.ts < desde || a.ts > hasta) return;
+          const k = toDateInputValue(new Date(a.ts));
+          byCat["Desayunador"][k] = (byCat["Desayunador"][k] || 0) + 1;
+        });
+      }
+      const selected = st.cats.slice();
+      const rows = selected.map(name => {
+        const perDay = byCat[name] || {};
+        const total = days.reduce((sum,d) => sum + (perDay[d] || 0), 0);
+        // "Por pasajero" usa solo los días que tienen pasajeros cargados, para
+        // que un día sin dato no infle la proporción.
+        const totalPaxDays = paxDays.reduce((sum,d) => sum + (perDay[d] || 0), 0);
+        return { name, color: colorFor(name), perDay, total, avg: total / days.length,
+                 perPax: paxTotal > 0 ? totalPaxDays / paxTotal : null, unit: unitFor(name) };
+      });
+
+      // --- Tarjetas de estadísticas ---
+      const cards = [];
+      if(single){
+        cards.push([paxDays.length ? fmtNum(paxTotal) : "—", "Pasajeros ese día"]);
+        if(cap > 0) cards.push([paxDays.length ? pct(paxTotal) : "—", "Ocupación"]);
+      }else{
+        cards.push([paxAvg !== null ? fmtNum(paxAvg,1) : "—", "Promedio por día"]);
+        cards.push([maxDay ? fmtNum(paxByDay[maxDay]) : "—", maxDay ? `Máximo (${fmtBucketLabel(maxDay)})` : "Máximo"]);
+        cards.push([minDay ? fmtNum(paxByDay[minDay]) : "—", minDay ? `Mínimo (${fmtBucketLabel(minDay)})` : "Mínimo"]);
+        cards.push([`${paxDays.length}/${days.length}`, "Días con pasajeros cargados"]);
+        if(cap > 0){
+          cards.push([paxAvg !== null ? pct(paxAvg) : "—", "Ocupación promedio"]);
+          cards.push([maxDay ? pct(paxByDay[maxDay]) : "—", "Ocupación máxima"]);
+        }
+      }
+      cards.push([hoyReg ? fmtNum(hoyReg.count) : "—", "Pasajeros hoy"]);
+      statsEl.innerHTML = `<div class="stat-grid">${cards.map(c => `<div class="stat-card"><div class="num">${c[0]}</div><div class="lbl">${esc(c[1])}</div></div>`).join("")}</div>`;
+
+      // --- Comparación (barras de totales + tabla) ---
+      const barItems = [{ name: single ? "Pasajeros" : "Pasajeros (suma de los días)", color: PAX_COLOR, value: paxTotal }]
+        .concat(rows.map(r => ({ name: r.name, color: r.color, value: r.total })));
+      const barMax = Math.max(1, ...barItems.map(b => b.value));
+      cmpEl.innerHTML = `
+        <h2>Pasajeros vs. consumo</h2>
+        ${!paxDays.length ? `<div class="msg info" style="margin-bottom:12px;">No hay pasajeros cargados en este período, así que solo se muestra el consumo.</div>` : ""}
+        ${barItems.map(b => `
+          <div class="pax-bar-row">
+            <div class="pax-bar-lbl">${esc(b.name)}</div>
+            <div class="pax-bar-track"><div class="pax-bar-fill" style="width:${(b.value / barMax * 100).toFixed(1)}%;background:${b.color};"></div></div>
+            <div class="pax-bar-val">${fmtNum(b.value)}</div>
+          </div>
+        `).join("")}
+        ${rows.length ? `
+          <div style="overflow-x:auto;margin-top:12px;">
+            <table>
+              <thead><tr><th>Categoría</th><th>Total</th>${single ? "" : "<th>Prom. por día</th>"}<th>Por pasajero</th></tr></thead>
+              <tbody>
+                <tr><td><b>Pasajeros</b></td><td>${paxDays.length ? fmtNum(paxTotal) : "—"}</td>${single ? "" : `<td>${paxAvg !== null ? fmtNum(paxAvg,1) : "—"}</td>`}<td>—</td></tr>
+                ${rows.map(r => `
+                  <tr>
+                    <td><span style="width:9px;height:9px;border-radius:50%;display:inline-block;background:${r.color};margin-right:6px;"></span>${esc(r.name)}</td>
+                    <td>${fmtNum(r.total)} <span style="color:var(--ink-soft);font-size:11px;">${r.unit}</span></td>
+                    ${single ? "" : `<td>${fmtNum(r.avg,1)}</td>`}
+                    <td>${r.perPax !== null ? fmtNum(r.perPax,2) : "—"}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+          <p style="font-size:11px;color:var(--ink-soft);margin:8px 0 0;">
+            "Por pasajero" divide lo retirado por la suma de pasajeros, usando solo los días que tienen pasajeros cargados.
+            Los retiros suman las cantidades registradas; el Desayunador cuenta aperturas.
+          </p>
+        ` : `<div class="empty">Tildá al menos una categoría para compararla con los pasajeros.</div>`}
+      `;
+
+      // --- Gráfico en el tiempo (solo si hay más de un día) ---
+      if(single){
+        chartCard.style.display = "none";
+      }else{
+        chartCard.style.display = "block";
+        const buckets = buildBuckets(desde, hasta, 31);
+        const size = buckets[0].dayKeys.length;
+        // Con rangos largos se agrupan días: cada punto muestra el promedio por día.
+        const paxVals = buckets.map(b => {
+          const present = b.dayKeys.filter(k => paxByDay[k] !== undefined);
+          return present.length ? present.reduce((sum,k) => sum + paxByDay[k], 0) / present.length : null;
+        });
+        const series = rows.map(r => ({
+          name: r.name, color: r.color, total: r.total, unit: r.unit,
+          values: buckets.map(b => b.dayKeys.reduce((sum,k) => sum + (r.perDay[k] || 0), 0) / (size > 1 ? b.dayKeys.length : 1))
+        }));
+        const normalized = st.scale === "norm";
+        q("#pxChartWrap").innerHTML = paxDays.length || series.length
+          ? buildPaxChartSVG(buckets, paxVals, series, normalized)
+          : `<div class="empty">No hay datos para graficar.</div>`;
+        q("#pxChartNote").textContent =
+          (size > 1 ? `Cada punto agrupa ${size} días y muestra el promedio por día. ` : "") +
+          (normalized ? "Cada serie está medida contra su propio máximo del período (100%)." : "Las barras son los pasajeros; las líneas, el consumo de cada categoría.");
+        q("#pxLegend").innerHTML = [{ name:"Pasajeros (barras)", color: PAX_COLOR, extra: paxDays.length ? `${fmtNum(paxTotal)} en total` : "Sin datos" }]
+          .concat(series.map(s => ({ name: s.name, color: s.color, extra: `${fmtNum(s.total)} ${s.unit}` })))
+          .map(l => `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;background:var(--bg);border-radius:12px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span style="width:11px;height:11px;border-radius:50%;background:${l.color};display:inline-block;flex-shrink:0;"></span>
+                <span style="font-weight:700;font-size:13px;">${esc(l.name)}</span>
+              </div>
+              <span style="color:var(--ink-soft);font-size:12.5px;">${esc(l.extra)}</span>
+            </div>
+          `).join("");
+      }
+
+      // --- Tabla de registros del período ---
+      const recs = pasajeros.filter(p => daySet.has(p.id)).sort((a,b) => b.id.localeCompare(a.id));
+      tbody.innerHTML = recs.length ? recs.map(p => `
+        <tr>
+          <td>${fmtDayFull(p.id)}</td><td><b>${p.count}</b></td><td>${esc(p.employeeName||"")}</td>
+          <td><button class="small-btn small-btn-danger" data-id="${esc(p.id)}" data-action="delPax">Borrar</button></td>
+        </tr>
+      `).join("") : `<tr><td colspan="4"><div class="empty">No hay pasajeros cargados en este período.</div></td></tr>`;
+      Array.from(tbody.querySelectorAll("[data-action='delPax']")).forEach(btn => {
+        btn.onclick = async () => {
+          if(!confirm(`¿Quitar el registro de pasajeros del ${fmtDayFull(btn.dataset.id)}?`)) return;
+          try{
+            await deletePasajeros(btn.dataset.id);
+            showToast("Registro eliminado", "ok");
+          }catch(err){
+            alert("No se pudo borrar: " + (err.message || err));
+          }
+          draw();
+        };
+      });
+    }
+
+    draw();
   }
 
   // =======================================================================
